@@ -194,8 +194,40 @@
     for (const s of SECTIONS) result[s.key] = unique(result[s.key]);
     return { groups: result, invalid, evidence: [], accounts: [], exclusions: [] };
   }
+  function removeCopiedLineEscapes(text) {
+    // Some rich-text copies add Markdown line-break backslashes to JSON.
+    // Only remove a trailing run outside strings; JSON escapes remain untouched.
+    let output = '', inString = false, escaped = false, removed = 0;
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (inString) {
+        output += char;
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') inString = false;
+      } else if (char === '"') { inString = true; output += char; }
+      else if (char === '\\') {
+        let end = i + 1;
+        while (text[end] === '\\') end++;
+        let next = end;
+        while (text[next] === ' ' || text[next] === '\t') next++;
+        if (next === text.length || text[next] === '\r' || text[next] === '\n') {
+          removed += end - i; i = end - 1;
+        } else output += char;
+      } else output += char;
+    }
+    return { text: output, removed };
+  }
   function parseStructuredResponse(text) {
-    let data; try { data = JSON.parse(text); } catch { throw Error('إجابة JSON غير صالحة. اطلب من أداة الذكاء تصحيحها دون تغيير المحتوى.'); }
+    let data, copyCleanup = 0;
+    try { data = JSON.parse(text); }
+    catch {
+      const cleaned = removeCopiedLineEscapes(text);
+      try {
+        if (!cleaned.removed) throw Error();
+        data = JSON.parse(cleaned.text); copyCleanup = cleaned.removed;
+      } catch { throw Error('إجابة JSON غير صالحة. اطلب من أداة الذكاء تصحيحها دون تغيير المحتوى.'); }
+    }
     if (data.format !== 'research-hunter-draft' || data.version !== 1 || !data.groups || typeof data.groups !== 'object') throw Error('استخدم بنية research-hunter-draft الإصدار 1 كما في البرومبت.');
     const unexpected = Object.keys(data.groups).filter(name => !SECTIONS.some(s => s.key === name));
     if (unexpected.length) throw Error('مجموعات غير مدعومة في JSON: ' + unexpected.join('، ') + '. استخدم الأقسام الأربعة فقط، والحسابات والاستبعادات في حقولها المخصصة.');
@@ -227,7 +259,7 @@
       accounts.push({ handle, sourceUrl: safeSource(item.sourceUrl), observedAt: validDate(item.observedAt) ? item.observedAt : '', note: String(item.note || '').slice(0, 1000) });
     }
     if (data.exclusions != null && (!Array.isArray(data.exclusions) || data.exclusions.some(t => typeof t !== 'string' || t.length > 120) || data.exclusions.length > 30)) throw Error('قائمة الاستبعادات المقترحة غير صالحة.');
-    return { groups, evidence, accounts, exclusions: unique(data.exclusions || []), invalid };
+    return { groups, evidence, accounts, exclusions: unique(data.exclusions || []), invalid, ...(copyCleanup ? { copyCleanup } : {}) };
   }
   function makePrompt(draft) {
     if (!draft.topic?.trim()) throw Error('اكتب موضوع البحث أولًا.');
@@ -250,6 +282,7 @@
       'كل عنصر في accounts يستخدم الحقول handle (اسم الحساب دون @)، sourceUrl (رابط الشاهد)، observedAt (تاريخ الاطلاع)، note (سبب الصلة). exclusions قائمة نصوص. لا تضع فاصلة داخل term الواحد لأن الفواصل تفصل المصطلحات عند تحريرها.',
       'اجعل exclusions اقتراحات لاستبعاد مصادر الضجيج فقط، دون استبعاد وجهات نظر مرتبطة بالبحث تلقائيًا. لا تكرر استبعادات تخرج الموضوع المقصود كله.',
       'أعد كائن JSON صالحًا واحدًا فقط بالبنية التالية. لا تضف مقدمات أو أقسامًا أخرى. استبدل المثال بمصطلحات فعلية، ولا تعِد الكلمات التوضيحية. جميع المصطلحات تظل مقترحات تحتاج مراجعة المستخدم مهما كانت الشواهد.',
+      'اكتب JSON مباشرة دون تنسيق Markdown أو شرطات عكسية مضافة عند نهايات الأسطر. أبقِ محارف الهروب المطلوبة داخل القيم النصية فقط.',
       JSON.stringify(example, null, 2)
     ].join('\n');
   }
