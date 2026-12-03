@@ -71,8 +71,11 @@ test('copy cleanup cannot bypass structured content or size validation', () => {
   assert.equal(result.evidence[0].sourceUrl, ''); assert.equal(result.invalid, 1);
 });
 
-test('generator prompt requests plain JSON without copied Markdown line escapes', () => {
-  assert.ok(C.makePrompt({ ...C.defaultDraft(), topic: 'البحث العلمي' }).includes('دون تنسيق Markdown أو شرطات عكسية'));
+test('generator prompt requests one JSON code block for the code-copy button', () => {
+  const p = C.makePrompt({ ...C.defaultDraft(), topic: 'البحث العلمي' });
+  assert.ok(p.includes('زر نسخ الكود'));
+  assert.equal((p.match(/```json\n/g) || []).length, 1);
+  assert.equal(JSON.parse(p.match(/```json\n([\s\S]*?)\n```$/)[1]).format, 'research-hunter-draft');
 });
 
 const escapeSource = (text, url, count) => text.replace(JSON.stringify(url), JSON.stringify(url).replace(/[:._-]/g, char => '\\'.repeat(count) + char));
@@ -145,4 +148,56 @@ test('URL cleanup retains HTTPS credential and length restrictions and never gue
   assert.throws(() => C.parseResponse(raw), /إجابة JSON غير صالحة/);
   const p = C.makePrompt({ ...C.defaultDraft(), topic: 'البحث العلمي' });
   assert.ok(p.includes('https://example.org/path_name'));
+});
+
+const withoutCopyMetadata = ({ copyCleanup, copyUrlCleanup, copySpacingCleanup, ...result }) => result;
+
+test('actual clipboard indentation pattern combines HTML spaces, line escapes and escaped URLs', () => {
+  const clean = JSON.stringify(draft(), null, 2), url = draft().groups.AR_PHRASES[0].sourceUrl;
+  const raw = escapeSource(clean, url, 1).replace(/\n +/g, line => '\n&#x20;' + line.slice(1));
+  const result = C.parseResponse(copy(raw, 1));
+  assert.equal(result.copySpacingCleanup, (raw.match(/&#x20;/g) || []).length);
+  assert.equal(result.copyUrlCleanup, 1); assert.ok(result.copyCleanup > 0);
+  assert.deepEqual(withoutCopyMetadata(result), C.parseResponse(clean));
+});
+
+test('only whitespace entities and Unicode spacing outside JSON strings are normalized', () => {
+  const clean = JSON.stringify(draft(), null, 2), expected = C.parseResponse(clean);
+  for (const space of ['&#x20;', '&#X0020;', '&#32;', '&nbsp;', '&#160;', '&#xA0;', '&ensp;', '&emsp;', '&thinsp;', '\u00a0', '\u2009', '\u202f', '\ufeff']) {
+    const result = C.parseResponse(clean.replace(/\n /g, '\n' + space));
+    assert.ok(result.copySpacingCleanup > 0); assert.deepEqual(withoutCopyMetadata(result), expected);
+  }
+});
+
+test('HTML-looking content and escaped quotes inside text and HTTPS values remain literal', () => {
+  const data = draft(); data.groups.AR_PHRASES[0].term = 'مصطلح \u00a0 حرفي';
+  data.groups.AR_PHRASES[0].note = 'لا تفك &#32; أو &nbsp; أو &quot; أو <script> هنا "داخل النص"';
+  data.groups.AR_PHRASES[0].sourceUrl = 'https://example.org/?literal=&#x20;&encoded=%26nbsp%3B';
+  const clean = JSON.stringify(data, null, 2), expected = C.parseResponse(clean);
+  const plain = C.parseResponse(clean); assert.equal(plain.copySpacingCleanup, undefined);
+  const repaired = C.parseResponse(clean.replace(/\n /g, '\n&#x20;'));
+  assert.deepEqual(withoutCopyMetadata(repaired), expected);
+  assert.equal(repaired.evidence[0].note, data.groups.AR_PHRASES[0].note);
+});
+
+test('non-whitespace entities and bidi controls cannot become JSON syntax or disappear', () => {
+  const clean = JSON.stringify(draft(), null, 2);
+  for (const entity of ['&quot;', '&#34;', '&#x22;', '&#123;', '&amp;', '&lt;', '&#x200f;', '\u200f', '\u202e']) {
+    assert.throws(() => C.parseResponse(clean.replace(/\n /g, '\n' + entity)), /إجابة JSON غير صالحة/);
+  }
+});
+
+test('spacing repair never guesses missing commas, quotes, truncated data or bypasses limits', () => {
+  const clean = JSON.stringify(draft(), null, 2), raw = clean.replace(/\n /g, '\n&#x20;');
+  for (const bad of [raw.replace('"version": 1,', '"version": 1'), raw.slice(0, -1), raw.replace('"format"', 'format')]) {
+    assert.throws(() => C.parseResponse(bad), /إجابة JSON غير صالحة/);
+  }
+  assert.throws(() => C.parseResponse('&#x20;'.repeat(26000) + raw), /طويلة/);
+});
+
+test('fenced clipboard replies and legacy plain JSON share the same terms and evidence', () => {
+  const clean = JSON.stringify(draft(), null, 2), raw = copy(clean.replace(/\n /g, '\n&#x20;'), 1, '\r\n');
+  const parsed = C.parseResponse('```json\n' + raw + '\n```');
+  assert.deepEqual(withoutCopyMetadata(parsed), C.parseResponse(clean));
+  assert.equal(parsed.evidence[0].status, 'candidate');
 });

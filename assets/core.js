@@ -194,6 +194,29 @@
     for (const s of SECTIONS) result[s.key] = unique(result[s.key]);
     return { groups: result, invalid, evidence: [], accounts: [], exclusions: [] };
   }
+  function normalizeCopiedJsonSpacing(text) {
+    // Rich-text copies can spell indentation as HTML whitespace entities.
+    // Decode whitespace only, outside JSON strings; never interpret HTML.
+    const whitespace = code => [9, 10, 13, 32, 160, 5760, 8232, 8233, 8239, 8287, 12288, 65279].includes(code) || (code >= 8192 && code <= 8202);
+    let output = '', inString = false, escaped = false, replaced = 0;
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (inString) {
+        output += char;
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') inString = false;
+      } else if (char === '"') { inString = true; output += char; }
+      else if (char === '&') {
+        const entity = text.slice(i, i + 16).match(/^&(?:(nbsp|ensp|emsp|thinsp)|#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6}));/u);
+        const code = entity ? entity[1] ? 32 : entity[2] ? parseInt(entity[2], 10) : parseInt(entity[3], 16) : -1;
+        if (entity && whitespace(code)) { output += ' '; i += entity[0].length - 1; replaced++; }
+        else output += char;
+      } else if (char !== ' ' && char !== '\n' && char !== '\r' && char !== '\t' && whitespace(char.charCodeAt(0))) { output += ' '; replaced++; }
+      else output += char;
+    }
+    return { text: output, replaced };
+  }
   function removeCopiedLineEscapes(text) {
     // Some rich-text copies add Markdown line-break backslashes to JSON.
     // Only remove a trailing run outside strings; JSON escapes remain untouched.
@@ -247,14 +270,15 @@
     return { text: output + text.slice(copiedFrom), repaired };
   }
   function parseStructuredResponse(text) {
-    let data, copyCleanup = 0, copyUrlCleanup = 0;
+    let data, copyCleanup = 0, copyUrlCleanup = 0, copySpacingCleanup = 0;
     try { data = JSON.parse(text); }
     catch {
-      const cleaned = removeCopiedLineEscapes(text);
+      const spacing = normalizeCopiedJsonSpacing(text);
+      const cleaned = removeCopiedLineEscapes(spacing.text);
       const urls = repairCopiedSourceUrls(cleaned.text);
       try {
-        if (!cleaned.removed && !urls.repaired) throw Error();
-        data = JSON.parse(urls.text); copyCleanup = cleaned.removed; copyUrlCleanup = urls.repaired;
+        if (!spacing.replaced && !cleaned.removed && !urls.repaired) throw Error();
+        data = JSON.parse(urls.text); copyCleanup = cleaned.removed; copyUrlCleanup = urls.repaired; copySpacingCleanup = spacing.replaced;
       } catch { throw Error('إجابة JSON غير صالحة. اطلب من أداة الذكاء تصحيحها دون تغيير المحتوى.'); }
     }
     if (data.format !== 'research-hunter-draft' || data.version !== 1 || !data.groups || typeof data.groups !== 'object') throw Error('استخدم بنية research-hunter-draft الإصدار 1 كما في البرومبت.');
@@ -288,7 +312,7 @@
       accounts.push({ handle, sourceUrl: safeSource(item.sourceUrl), observedAt: validDate(item.observedAt) ? item.observedAt : '', note: String(item.note || '').slice(0, 1000) });
     }
     if (data.exclusions != null && (!Array.isArray(data.exclusions) || data.exclusions.some(t => typeof t !== 'string' || t.length > 120) || data.exclusions.length > 30)) throw Error('قائمة الاستبعادات المقترحة غير صالحة.');
-    return { groups, evidence, accounts, exclusions: unique(data.exclusions || []), invalid, ...(copyCleanup ? { copyCleanup } : {}), ...(copyUrlCleanup ? { copyUrlCleanup } : {}) };
+    return { groups, evidence, accounts, exclusions: unique(data.exclusions || []), invalid, ...(copyCleanup ? { copyCleanup } : {}), ...(copyUrlCleanup ? { copyUrlCleanup } : {}), ...(copySpacingCleanup ? { copySpacingCleanup } : {}) };
   }
   function makePrompt(draft) {
     if (!draft.topic?.trim()) throw Error('اكتب موضوع البحث أولًا.');
@@ -311,9 +335,9 @@
       'كل عنصر في accounts يستخدم الحقول handle (اسم الحساب دون @)، sourceUrl (رابط الشاهد)، observedAt (تاريخ الاطلاع)، note (سبب الصلة). exclusions قائمة نصوص. لا تضع فاصلة داخل term الواحد لأن الفواصل تفصل المصطلحات عند تحريرها.',
       'اجعل exclusions اقتراحات لاستبعاد مصادر الضجيج فقط، دون استبعاد وجهات نظر مرتبطة بالبحث تلقائيًا. لا تكرر استبعادات تخرج الموضوع المقصود كله.',
       'أعد كائن JSON صالحًا واحدًا فقط بالبنية التالية. لا تضف مقدمات أو أقسامًا أخرى. استبدل المثال بمصطلحات فعلية، ولا تعِد الكلمات التوضيحية. جميع المصطلحات تظل مقترحات تحتاج مراجعة المستخدم مهما كانت الشواهد.',
-      'اكتب JSON مباشرة دون تنسيق Markdown أو شرطات عكسية مضافة عند نهايات الأسطر. أبقِ محارف الهروب المطلوبة داخل القيم النصية فقط.',
+      'ضع كائن JSON داخل كتلة شيفرة واحدة باللغة json ليظهر زر نسخ الكود. لا تضع نصًا قبل الكتلة أو بعدها، ولا تضف شرطات عكسية لتنسيق النص العادي. أبقِ محارف الهروب المطلوبة داخل القيم النصية فقط.',
       'اكتب روابط الشواهد بصيغتها المعتادة مثل https://example.org/path_name؛ لا تضف شرطة عكسية قبل النقطتين أو النقاط أو الشرطة السفلية في الرابط.',
-      JSON.stringify(example, null, 2)
+      '```json\n' + JSON.stringify(example, null, 2) + '\n```'
     ].join('\n');
   }
   function collectTerms(categories, selected, extra = '') {
