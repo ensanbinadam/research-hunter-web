@@ -218,14 +218,43 @@
     }
     return { text: output, removed };
   }
+  function repairCopiedSourceUrls(text) {
+    // Only repair sourceUrl values in a failed JSON parse. Never rewrite a
+    // valid canonical HTTPS string or punctuation in terms, notes or keys.
+    let output = '', copiedFrom = 0, start = -1, escaped = false;
+    let lastStringEnd = 0, lastStringValue, repaired = 0;
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (start < 0) { if (char === '"') { start = i; escaped = false; } continue; }
+      if (escaped) { escaped = false; continue; }
+      if (char === '\\') { escaped = true; continue; }
+      if (char !== '"') continue;
+      const token = text.slice(start, i + 1); let value, replacement = token;
+      try { value = JSON.parse(token); } catch { /* It may contain copied Markdown escapes. */ }
+      const isSourceValue = lastStringValue === 'sourceUrl' && /^\s*:\s*$/u.test(text.slice(lastStringEnd, start));
+      if (isSourceValue && /^"https/i.test(token) && !(typeof value === 'string' && /^https:\/\//i.test(value))) {
+        const candidate = token.replace(/\\+([:._-])/gu, '$1');
+        if (candidate !== token) {
+          try {
+            const decoded = JSON.parse(candidate);
+            if (/^https:\/\//i.test(decoded)) { sourceUrl(decoded); replacement = candidate; repaired++; }
+          } catch { /* Leave unsupported or unsafe values for strict validation. */ }
+        }
+      }
+      output += text.slice(copiedFrom, start) + replacement;
+      copiedFrom = i + 1; lastStringEnd = i + 1; lastStringValue = value; start = -1;
+    }
+    return { text: output + text.slice(copiedFrom), repaired };
+  }
   function parseStructuredResponse(text) {
-    let data, copyCleanup = 0;
+    let data, copyCleanup = 0, copyUrlCleanup = 0;
     try { data = JSON.parse(text); }
     catch {
       const cleaned = removeCopiedLineEscapes(text);
+      const urls = repairCopiedSourceUrls(cleaned.text);
       try {
-        if (!cleaned.removed) throw Error();
-        data = JSON.parse(cleaned.text); copyCleanup = cleaned.removed;
+        if (!cleaned.removed && !urls.repaired) throw Error();
+        data = JSON.parse(urls.text); copyCleanup = cleaned.removed; copyUrlCleanup = urls.repaired;
       } catch { throw Error('إجابة JSON غير صالحة. اطلب من أداة الذكاء تصحيحها دون تغيير المحتوى.'); }
     }
     if (data.format !== 'research-hunter-draft' || data.version !== 1 || !data.groups || typeof data.groups !== 'object') throw Error('استخدم بنية research-hunter-draft الإصدار 1 كما في البرومبت.');
@@ -259,7 +288,7 @@
       accounts.push({ handle, sourceUrl: safeSource(item.sourceUrl), observedAt: validDate(item.observedAt) ? item.observedAt : '', note: String(item.note || '').slice(0, 1000) });
     }
     if (data.exclusions != null && (!Array.isArray(data.exclusions) || data.exclusions.some(t => typeof t !== 'string' || t.length > 120) || data.exclusions.length > 30)) throw Error('قائمة الاستبعادات المقترحة غير صالحة.');
-    return { groups, evidence, accounts, exclusions: unique(data.exclusions || []), invalid, ...(copyCleanup ? { copyCleanup } : {}) };
+    return { groups, evidence, accounts, exclusions: unique(data.exclusions || []), invalid, ...(copyCleanup ? { copyCleanup } : {}), ...(copyUrlCleanup ? { copyUrlCleanup } : {}) };
   }
   function makePrompt(draft) {
     if (!draft.topic?.trim()) throw Error('اكتب موضوع البحث أولًا.');
@@ -283,6 +312,7 @@
       'اجعل exclusions اقتراحات لاستبعاد مصادر الضجيج فقط، دون استبعاد وجهات نظر مرتبطة بالبحث تلقائيًا. لا تكرر استبعادات تخرج الموضوع المقصود كله.',
       'أعد كائن JSON صالحًا واحدًا فقط بالبنية التالية. لا تضف مقدمات أو أقسامًا أخرى. استبدل المثال بمصطلحات فعلية، ولا تعِد الكلمات التوضيحية. جميع المصطلحات تظل مقترحات تحتاج مراجعة المستخدم مهما كانت الشواهد.',
       'اكتب JSON مباشرة دون تنسيق Markdown أو شرطات عكسية مضافة عند نهايات الأسطر. أبقِ محارف الهروب المطلوبة داخل القيم النصية فقط.',
+      'اكتب روابط الشواهد بصيغتها المعتادة مثل https://example.org/path_name؛ لا تضف شرطة عكسية قبل النقطتين أو النقاط أو الشرطة السفلية في الرابط.',
       JSON.stringify(example, null, 2)
     ].join('\n');
   }
